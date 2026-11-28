@@ -1,4 +1,4 @@
-name: Build Cross-Platform (Windows / macOS / Android)
+name: Build & Release Cross-Platform (Windows / macOS / Android)
 
 on:
   workflow_dispatch:
@@ -90,7 +90,62 @@ jobs:
       - run: npm ci
       - run: npm run tauri android init -- --ci
       - run: npm run tauri android build -- --apk --target aarch64
+      - name: Sign Android APK (if keystore secret configured)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p android-dist
+          UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          VERSION=$(node -p "require('./package.json').version")
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release.jks
+            BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+            "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED_APK" aligned.apk
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks release.jks \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+              --key-pass "pass:$ANDROID_KEY_PASSWORD" \
+              --out "android-dist/omni-app_${VERSION}_android-arm64.apk" \
+              aligned.apk
+            "$BUILD_TOOLS/apksigner" verify "android-dist/omni-app_${VERSION}_android-arm64.apk"
+            rm -f release.jks aligned.apk
+          else
+            cp "$UNSIGNED_APK" "android-dist/omni-app_${VERSION}_android-arm64-unsigned.apk"
+          fi
+          ls -lh android-dist/
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          path: android-dist/*.apk
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') && !endsWith(github.ref_name, '-win')
+    needs: [build-windows, build-macos, build-android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Collect release assets
+        run: |
+          mkdir -p release-assets
+          find artifacts -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.dmg" -o -name "*.apk" \) -exec cp {} release-assets/ \;
+          ls -lh release-assets/
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Omni App $GITHUB_REF_NAME" \
+              --generate-notes
+          fi
